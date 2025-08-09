@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="ro">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Autotune + Reverb simplu</title>
+  <style>
+    body { font-family: Arial, sans-serif; padding: 20px; text-align: center; background: #111; color: #eee; }
+    button { font-size: 18px; margin: 10px; padding: 10px 20px; }
+  </style>
+</head>
+<body>
+  <h1>Înregistrează vocea cu autotune & reverb</h1>
+  <button id="recordBtn">Înregistrează 5 secunde</button>
+  <button id="playBtn" disabled>Redă cu efecte</button>
+  <p id="status"></p>
+
+  <script>
+    const recordBtn = document.getElementById('recordBtn');
+    const playBtn = document.getElementById('playBtn');
+    const status = document.getElementById('status');
+
+    let audioContext;
+    let recordedBuffer;
+
+    // Gamă simplă C major (note MIDI)
+    const scaleNotes = [60, 62, 64, 65, 67, 69, 71, 72]; 
+
+    // Transformă frecvență în nota MIDI
+    function freqToMidi(freq) {
+      return 69 + 12 * Math.log2(freq / 440);
+    }
+
+    // Transformă nota MIDI în frecvență
+    function midiToFreq(midi) {
+      return 440 * Math.pow(2, (midi - 69) / 12);
+    }
+
+    // Găsește nota cea mai apropiată din gamă
+    function snapToScale(freq) {
+      const midi = freqToMidi(freq);
+      let closest = scaleNotes[0];
+      let minDist = Math.abs(midi - closest);
+      for(let note of scaleNotes) {
+        let dist = Math.abs(midi - note);
+        if(dist < minDist) {
+          minDist = dist;
+          closest = note;
+        }
+      }
+      return midiToFreq(closest);
+    }
+
+    // Aplică un pitch shift simplu pe buffer
+    function applyAutotune(buffer) {
+      const length = buffer.length;
+      const sampleRate = buffer.sampleRate;
+      const inputData = buffer.getChannelData(0);
+      const outputBuffer = audioContext.createBuffer(1, length, sampleRate);
+      const outputData = outputBuffer.getChannelData(0);
+
+      // Vom face o simplificare: vom procesa în blocuri mici (ex 1024 eșantioane)
+      // estimăm frecvența dominantă cu o metodă simplă (autocorelare), apoi corectăm pitch
+      const blockSize = 1024;
+
+      function autoCorrelate(bufferSegment, sampleRate) {
+        let size = bufferSegment.length;
+        let rms = 0;
+        for(let i=0; i<size; i++) rms += bufferSegment[i]*bufferSegment[i];
+        rms = Math.sqrt(rms/size);
+        if(rms < 0.01) return -1; // semnal slab
+
+        let maxShift = Math.floor(size/2);
+        let bestOffset = -1;
+        let bestCorrelation = 0;
+        for(let offset=20; offset<maxShift; offset++) {
+          let correlation = 0;
+          for(let i=0; i<size - offset; i++) {
+            correlation += bufferSegment[i] * bufferSegment[i+offset];
+          }
+          if(correlation > bestCorrelation) {
+            bestCorrelation = correlation;
+            bestOffset = offset;
+          }
+        }
+        if(bestCorrelation > 0.1) {
+          return sampleRate / bestOffset;
+        } else {
+          return -1;
+        }
+      }
+
+      for(let i=0; i<length; i+=blockSize) {
+        let block = inputData.subarray(i, i + blockSize);
+        if(block.length < blockSize) break;
+        let freq = autoCorrelate(block, sampleRate);
+        if(freq > 0) {
+          let tunedFreq = snapToScale(freq);
+          let pitchRatio = tunedFreq / freq;
+          // Aplicăm pitch shift simplu prin interpolare
+          for(let j=0; j<blockSize; j++) {
+            let srcIndex = i + Math.floor(j / pitchRatio);
+            if(srcIndex < length) {
+              outputData[i+j] = inputData[srcIndex];
+            } else {
+              outputData[i+j] = 0;
+            }
+          }
+        } else {
+          // Dacă nu am găsit frecvență, copiem normal
+          for(let j=0; j<blockSize; j++) {
+            outputData[i+j] = inputData[i+j];
+          }
+        }
+      }
+
+      return outputBuffer;
+    }
+
+    // Aplica un reverb simplu cu delay și feedback
+    function applyReverb(sourceNode) {
+      const delay = audioContext.createDelay();
+      delay.delayTime.value = 0.2; // 200ms delay
+
+      const feedback = audioContext.createGain();
+      feedback.gain.value = 0.4; // feedback amount
+
+      delay.connect(feedback);
+      feedback.connect(delay);
+
+      sourceNode.connect(delay);
+      delay.connect(audioContext.destination);
+      sourceNode.connect(audioContext.destination);
+    }
+
+    recordBtn.onclick = async () => {
+      if(!audioContext) audioContext = new AudioContext();
+
+      status.textContent = 'Se înregistrează 5 secunde...';
+
+      const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+      const mediaRecorder = new MediaRecorder(stream);
+      let chunks = [];
+
+      mediaRecorder.ondataavailable = e => chunks.push(e.data);
+      mediaRecorder.onstop = async () => {
+        const blob = new Blob(chunks, {type:'audio/webm'});
+        const arrayBuffer = await blob.arrayBuffer();
+        recordedBuffer = await audioContext.decodeAudioData(arrayBuffer);
+        status.textContent = 'Înregistrarea este gata!';
+        playBtn.disabled = false;
+      };
+
+      mediaRecorder.start();
+      setTimeout(() => mediaRecorder.stop(), 5000);
+    };
+
+    playBtn.onclick = () => {
+      if(!recordedBuffer) return;
+
+      const tunedBuffer = applyAutotune(recordedBuffer);
+
+      const source = audioContext.createBufferSource();
+      source.buffer = tunedBuffer;
+
+      // Aplicăm reverb
+      const delay = audioContext.createDelay();
+      delay.delayTime.value = 0.25;
+
+      const feedback = audioContext.createGain();
+      feedback.gain.value = 0.5;
+
+      delay.connect(feedback);
+      feedback.connect(delay);
+
+      source.connect(delay);
+      delay.connect(audioContext.destination);
+      source.connect(audioContext.destination);
+
+      source.start();
+
+      status.textContent = 'Redare cu autotune + reverb';
+    };
+  </script>
+</body>
+</html>
